@@ -315,9 +315,8 @@ def raytrace_black_hole(
             pos_next, p_next = step_geodesic_rk4(pos, p, M, a, h)
             
             # 3D Volumetric Accretion Disk Integration
-            # We integrate density, absorption, and color along the ray inside the disk envelope
             if r_in < r_val < r_out:
-                # Flared disk height geometry (gets thicker at larger radii)
+                # Flared disk height geometry (thickens at larger radii)
                 h_disk = 0.042 * r_val
                 z_factor = ti.exp(-pos.z * pos.z / (2.0 * h_disk * h_disk + 1e-4))
                 
@@ -587,7 +586,7 @@ def update_particles_kernel():
         
         a_total = a_pn + a_drag
         
-        # Viscous damping / gas drag for plasma simulation (spirals inward more dynamically)
+        # Viscous damping / gas drag for plasma simulation (spirals inward dynamically)
         v_next = ti.Vector([0.0, 0.0, 0.0])
         if part_type[i] == 1:
             v_next = (v + a_total * dt_val) * (1.0 - 0.018 * dt_val)
@@ -667,6 +666,46 @@ def clear_particles_kernel():
     """Deactivates all particles currently stored in fields."""
     for i in range(max_particles):
         part_active[i] = 0
+
+@ti.kernel
+def init_simulation_kernel():
+    """Initializes 8,000 accretion disk particles in stable, circular Keplerian orbits."""
+    M = M_field[None]
+    a = a_field[None]
+    r_in = calc_r_isco_ti(M, a)
+    r_out = 16.0 * M
+    
+    for i in range(8000):
+        # Dense square distribution inwards
+        u = ti.random()
+        r = r_in + (r_out - r_in) * (u * u)
+        theta = ti.random() * 2.0 * math.pi
+        z = (ti.random() - 0.5) * 0.075 * r  # Flared geometry
+        
+        part_pos[i] = ti.Vector([r * ti.cos(theta), r * ti.sin(theta), z])
+        
+        # Keplerian orbital velocity in Kerr spacetime
+        omega = ti.sqrt(M) / (r * ti.sqrt(r) + a * ti.sqrt(M) + 1e-4)
+        v_mag = omega * r
+        
+        # Perturbed circular tangent directions
+        perturb = 0.035 * v_mag
+        vx = -v_mag * ti.sin(theta) + (ti.random() - 0.5) * perturb
+        vy = v_mag * ti.cos(theta) + (ti.random() - 0.5) * perturb
+        vz = (ti.random() - 0.5) * perturb
+        
+        part_vel[i] = ti.Vector([vx, vy, vz])
+        
+        # Temperature color mapping
+        T = 1.8 * ti.pow(r_in / r, 0.75)
+        part_color[i] = get_blackbody_color(T)
+        part_active[i] = 1
+        part_type[i] = 1  # Type 1: Gas particles (subject to viscous friction)
+        part_age[i] = 0.0
+        part_max_age[i] = 10000.0  # Persistent accretion disk
+        part_proper_time[i] = 0.0
+        part_last_emit[i] = 0.0
+        part_trail_count[i] = 0
 
 # ==========================================
 # PYTHON HOST CONTROLLER AND APP INITIALIZER
@@ -772,11 +811,17 @@ def main():
     window = ti.ui.Window("Einstein's Horizon - Kerr Black Hole Raytracer", res=(width, height), vsync=True)
     canvas = window.get_canvas()
     
-    # Camera settings
+    # 6DoF Camera Variables
+    cam_pos = np.array([0.0, -18.0, 4.5], dtype=np.float32)
+    pitch = -0.22      # Pitch rotation
+    yaw = 1.57         # Yaw rotation
+    fov_scale = 1.6
+    
+    # Auto-orbit configuration variables
+    orbit_mode = True
     cam_dist = 22.0
-    cam_elevation = 0.25   # Angle in radians (elevation above equatorial disk)
-    cam_azimuth = 0.0      # Angular coordinate rotation angle
-    fov_scale = 1.6        # Focal scale
+    cam_elevation = 0.25
+    cam_azimuth = 0.0
     
     # Interactive variables
     paused = False
@@ -791,6 +836,9 @@ def main():
     sim_speed_val = 1.0
     overlay_enabled_val = 1
     disco_val = 0
+    
+    # Initialize fields and disk particles
+    init_simulation_kernel()
     
     # Print controls details to console
     print("\n" + "="*50)
@@ -807,13 +855,15 @@ def main():
     print("  [SPACE]        : Pause / Resume simulation")
     print("  [UP ARROW]     : Increase simulation speed")
     print("  [DOWN ARROW]   : Decrease simulation speed")
-    print("  [W] / [S]      : Zoom Camera In / Out")
+    print("  [W] / [S]      : Fly Forward / Backward (or Orbit Zoom)")
+    print("  [A] / [D]      : Strafe Left / Right")
+    print("  [Q] / [E]      : Fly Up / Down")
     print("  [R]            : Reset black hole and particles")
     print("  [P] + MouseClk : Spawn planet in stable circular orbit")
     print("  [G] + MouseClk : Spawn gas cloud (Observe TIDAL DISRUPTION)")
     print("  [S] + MouseClk : Spawn stellar mass star")
     print("  [C]            : Clear all spawned test particles")
-    print("  [RIGHT-CLICK]  : Drag mouse to orbit camera around black hole")
+    print("  [RIGHT-CLICK]  : Drag mouse to look around / steer flight camera")
     print("="*50 + "\n")
     
     # Start loop
@@ -835,9 +885,14 @@ def main():
                 print(f"Simulation {'PAUSED' if paused else 'RESUMED'}.")
             elif ev.key == 'r':
                 clear_particles_kernel()
+                init_simulation_kernel()
                 M_val = 1.0
                 a_val = 0.85
                 disk_brightness_val = 1.5
+                orbit_mode = True
+                cam_dist = 22.0
+                cam_elevation = 0.25
+                cam_azimuth = 0.0
                 print("Simulation reset.")
             elif ev.key == 'c':
                 clear_particles_kernel()
@@ -848,45 +903,75 @@ def main():
             elif ev.key == ti.ui.DOWN:
                 sim_speed_val = max(0.0, sim_speed_val - 0.25)
                 print(f"Sim speed decreased to: {sim_speed_val:.2f}")
-                
-        # Handle continuous camera zoom keys
-        if window.is_pressed('w'):
-            cam_dist = max(3.5, cam_dist - 0.25)
-        if window.is_pressed('s'):
-            cam_dist = min(38.0, cam_dist + 0.25)
-            
-        # 2. Camera coordinate rotation & drag handler
-        if window.is_pressed(ti.ui.RMB):
-            mx, my = window.get_cursor_pos()
-            if not dragging:
-                last_mx, last_my = mx, my
-                dragging = True
-            else:
-                cam_azimuth -= (mx - last_mx) * 4.5
-                cam_elevation += (my - last_my) * 2.8
-                cam_elevation = max(-1.42, min(1.42, cam_elevation))
-                last_mx, last_my = mx, my
-        else:
-            dragging = False
-            
-        # Auto orbit slowly if not paused
-        if not paused and not dragging:
-            cam_azimuth += 0.0016
-            
-        # Compute Camera 3D vectors
-        cz = cam_dist * math.sin(cam_elevation)
-        c_proj = cam_dist * math.cos(cam_elevation)
-        cx = c_proj * math.cos(cam_azimuth)
-        cy = c_proj * math.sin(cam_azimuth)
-        cam_pos = np.array([cx, cy, cz], dtype=np.float32)
         
-        cam_fwd = -cam_pos / np.linalg.norm(cam_pos)
-        cam_right = np.cross(cam_fwd, np.array([0.0, 0.0, 1.0], dtype=np.float32))
+        # 2. Free Flight Camera movement or Auto-Orbiting
+        # Compute Camera orientation vectors
+        fx = math.cos(pitch) * math.cos(yaw)
+        fy = math.cos(pitch) * math.sin(yaw)
+        fz = math.sin(pitch)
+        cam_fwd = np.array([fx, fy, fz], dtype=np.float32)
+        cam_fwd = cam_fwd / np.linalg.norm(cam_fwd)
+        
+        cam_right = np.array([-math.sin(yaw), math.cos(yaw), 0.0], dtype=np.float32)
         cam_right = cam_right / np.linalg.norm(cam_right)
+        
         cam_up = np.cross(cam_right, cam_fwd)
         cam_up = cam_up / np.linalg.norm(cam_up)
         
-        # 3. Interactive particle spawning with Mouse Click + key down
+        # Check movement inputs (which override auto-orbit mode)
+        movement_key_pressed = False
+        for key in ['w', 's', 'a', 'd', 'q', 'e']:
+            if window.is_pressed(key):
+                movement_key_pressed = True
+                
+        if movement_key_pressed or window.is_pressed(ti.ui.RMB):
+            orbit_mode = False
+            
+        if orbit_mode:
+            # Cinematic auto-orbit mode
+            if not paused:
+                cam_azimuth += 0.0016
+            cz = cam_dist * math.sin(cam_elevation)
+            c_proj = cam_dist * math.cos(cam_elevation)
+            cx = c_proj * math.cos(cam_azimuth)
+            cy = c_proj * math.sin(cam_azimuth)
+            cam_pos = np.array([cx, cy, cz], dtype=np.float32)
+            
+            # Point camera direction at origin
+            look_fwd = -cam_pos / np.linalg.norm(cam_pos)
+            yaw = math.atan2(look_fwd[1], look_fwd[0])
+            pitch = math.asin(look_fwd[2])
+        else:
+            # 6DoF Flight mode movement
+            move_speed = 0.35 * sim_speed_val
+            if window.is_pressed('w'):
+                cam_pos += cam_fwd * move_speed
+            if window.is_pressed('s'):
+                cam_pos -= cam_fwd * move_speed
+            if window.is_pressed('a'):
+                cam_pos -= cam_right * move_speed
+            if window.is_pressed('d'):
+                cam_pos += cam_right * move_speed
+            if window.is_pressed('q'):
+                cam_pos += cam_up * move_speed
+            if window.is_pressed('e'):
+                cam_pos -= cam_up * move_speed
+                
+            # Pitch and yaw rotation steer with Mouse Drag
+            if window.is_pressed(ti.ui.RMB):
+                mx, my = window.get_cursor_pos()
+                if not dragging:
+                    last_mx, last_my = mx, my
+                    dragging = True
+                else:
+                    yaw -= (mx - last_mx) * 3.5
+                    pitch += (my - last_my) * 2.5
+                    pitch = max(-1.42, min(1.42, pitch))
+                    last_mx, last_my = mx, my
+            else:
+                dragging = False
+                
+        # 3. Interactive particle spawning with Mouse Click
         if window.is_pressed(ti.ui.LMB):
             mx, my = window.get_cursor_pos()
             world_pos = get_mouse_world_plane(mx, my, cam_pos, cam_fwd, cam_right, cam_up, fov_scale)
@@ -898,14 +983,13 @@ def main():
                 elif window.is_pressed('s'):
                     spawn_star(world_pos)
                     
-        # 4. Step Physics & handle signal emissions
+        # 4. Step Physics & proper time emissions
         if not paused:
             time_field[None] += dt_field[None] * sim_speed_val
             update_particles_kernel()
             handle_proper_time_emissions()
             
-        # 5. Execute 3 Layer Rendering Pipeline on GPU
-        # Layer 1: Raytrace Kerr space accretion disk & starfield
+        # 5. Execute Volumetric Raytracing & Rendering pipeline on GPU
         raytrace_black_hole(
             ti.Vector(cam_pos),
             ti.Vector(cam_fwd),
@@ -914,7 +998,6 @@ def main():
             fov_scale
         )
         
-        # Layer 2: Render interactive lensed particles and trails
         draw_particles_to_buffer(
             ti.Vector(cam_pos),
             ti.Vector(cam_fwd),
@@ -923,7 +1006,6 @@ def main():
             fov_scale
         )
         
-        # Layer 3: Render scientific overlays (ISCO, horizon, light sphere)
         draw_scientific_overlays(
             ti.Vector(cam_pos),
             ti.Vector(cam_fwd),
@@ -932,32 +1014,36 @@ def main():
             fov_scale
         )
         
-        # Final Step: Apply filmic tone mapping & resolve buffer
         resolve_frame()
-        
-        # Render the image buffer
         canvas.set_image(pixels)
         
-        # 6. Render GUI panel with slider adjustments
+        # 6. Render GUI panel with dynamic General Relativity readouts
         gui = window.get_gui()
-        gui.begin("Einstein's Horizon", 0.02, 0.02, 0.32, 0.45)
+        gui.begin("Einstein's Horizon", 0.02, 0.02, 0.32, 0.52)
         
         gui.text("PHYSICAL CONSTANTS:")
         M_val = gui.slider_float("Mass (M)", M_val, 0.2, 2.5)
-        a_val = gui.slider_float("Spin Parameter (a)", a_val, -0.999, 0.999)
+        a_val = gui.slider_float("Spin (a)", a_val, -0.999, 0.999)
         disk_brightness_val = gui.slider_float("Disk Glow", disk_brightness_val, 0.1, 4.0)
         
-        gui.text("CAMERA & SIM SETTINGS:")
-        cam_dist = gui.slider_float("Cam Distance", cam_dist, 4.0, 36.0)
+        gui.text("FLIGHT & QUALITY SETTINGS:")
+        orbit_mode = gui.checkbox("Cinematic Auto Orbit", orbit_mode)
         fov_scale = gui.slider_float("FOV Zoom", fov_scale, 0.5, 3.5)
         sim_speed_val = gui.slider_float("Time Flow", sim_speed_val, 0.0, 3.0)
-        quality_steps = gui.slider_int("Lensing Quality", quality_steps, 20, 150)
+        quality_steps = gui.slider_int("Lensing Steps", quality_steps, 20, 150)
         
-        gui.text("VISUAL OVERLAYS:")
+        gui.text("OVERLAYS:")
         overlay_enabled_val = gui.checkbox("Show Horizons/ISCO", overlay_enabled_val)
-        disco_val = gui.checkbox("Cinematic Disco Mode", disco_val)
+        disco_val = gui.checkbox("Disco Mode", disco_val)
         
-        # Calculate and display current physics data
+        # Dynamically evaluate local GR fields at observer position
+        r_cam = np.linalg.norm(cam_pos)
+        f_cam = (2.0 * M_val * r_cam**3) / (r_cam**4 + a_val**2 * cam_pos[2]**2 + 1e-5)
+        time_dilation = 1.0 / math.sqrt(max(1e-5, 1.0 - f_cam))
+        frame_dragging = (2.0 * a_val * M_val * r_cam) / (r_cam**4 + a_val**2 * cam_pos[2]**2 + 1e-5)
+        potential = -G * M_val / r_cam
+        
+        # Calculate horizons for printouts
         r_hor = M_val + math.sqrt(max(0.0, M_val**2 - a_val**2))
         r_isco = 6.0 * M_val
         if abs(a_val) > 1e-4:
@@ -967,9 +1053,15 @@ def main():
             Z2 = math.sqrt(3.0 * abs_a**2 / M_val**2 + Z1**2)
             r_isco = M_val * (3.0 + Z2 - sgn * math.sqrt(max(0.0, (3.0 - Z1) * (3.0 + Z1 + 2.0 * Z2))))
             
-        gui.text(f"Event Horizon Radius: {r_hor:.3f}")
-        gui.text(f"Photon Sphere Radius: {3.0 * M_val:.3f}")
-        gui.text(f"ISCO Inner Edge: {r_isco:.3f}")
+        gui.text("LOCAL RELATIVITY METRICS:")
+        gui.text(f"  Obs Distance: {r_cam:.2f} M")
+        gui.text(f"  Grav. Potential: {potential:.4f} c^2")
+        gui.text(f"  Time Dilation: {time_dilation:.4f}x")
+        gui.text(f"  Frame Dragging Freq: {frame_dragging:.4f} rad/s")
+        gui.text("CRITICAL BOUNDARIES:")
+        gui.text(f"  Horizon r+: {r_hor:.3f} M")
+        gui.text(f"  Photon sphere: {3.0 * M_val:.3f} M")
+        gui.text(f"  ISCO Inner Edge: {r_isco:.3f} M")
         
         gui.end()
         
