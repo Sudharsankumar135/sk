@@ -2,7 +2,7 @@ import taichi as ti
 import numpy as np
 import math
 
-# Initialize Taichi
+# Initialize Taichi with GPU acceleration
 try:
     ti.init(arch=ti.gpu)
 except Exception:
@@ -10,527 +10,968 @@ except Exception:
     print("Running on CPU, expect lower FPS. Lower the particle count if it crawls.")
 
 # ==========================================
-# PHYSICS CONSTANTS & CONFIGURATION
+# CONFIGURATION & RESOLUTION
 # ==========================================
-# We use GR natural units where G = 1, M = 1, and the speed of light c = 1.
-# Under these units, the event horizon (Schwarzschild radius) rs is exactly 2.
-G = 1.0          # Gravitational constant
-M = 1.0          # Black hole mass
-c = 1.0          # Speed of light
-rs = 2.0 * G * M / (c**2) # Schwarzschild radius = 2.0
+# We render to a 960x600 buffer which is upscaled to 1280x800 dynamically.
+res_w, res_h = 960, 600
+aspect = res_w / res_h
 
-# Accretion Disk Dimensions
-r_in = 3.0 * rs  # Innermost Stable Circular Orbit (ISCO) = 6.0. Orbits below this are unstable.
-r_out = 22.0     # Outer edge of the accretion disk
-
-# Viscosity & Accretion parameters
-tau = 8.0        # Viscous relaxation time (friction drag pulling velocity to Keplerian flow)
-T_max = 1.8      # Maximum temperature scale for color mapping
-
-# Jet physics
-v_jet = 0.75 * c # Relativistic jet ejection speed (75% speed of light)
-
-# Particle Counts
-num_disk = 50000
-num_jets = 15000
-num_stars = 5000
-num_particles = num_disk + num_jets + num_stars
-
-# Dynamic Simulation Parameters in Taichi Fields
-dt = ti.field(dtype=ti.f32, shape=())
-dt[None] = 0.02  # Initial time step size
-
-jets_enabled = ti.field(dtype=ti.i32, shape=())
-jets_enabled[None] = 1 # Enable relativistic jets by default
+# Maximum particles in the scene (increased for denser gas flows and stellar backgrounds)
+max_particles = 12000
 
 # ==========================================
-# TAICHI FIELDS
+# TAICHI FIELDS (STATE STORAGE)
 # ==========================================
-# 3D Physical State of Particles
-pos = ti.Vector.field(3, dtype=ti.f32, shape=num_particles)
-vel = ti.Vector.field(3, dtype=ti.f32, shape=num_particles)
-color = ti.Vector.field(3, dtype=ti.f32, shape=num_particles)
-temp = ti.field(dtype=ti.f32, shape=num_particles)
-p_type = ti.field(dtype=ti.i32, shape=num_particles) # 0: Disk, 1: Jet, 2: Background Star
-age = ti.field(dtype=ti.f32, shape=num_particles)
+# Black Hole Parameters in global fields
+M_field = ti.field(dtype=ti.f32, shape=())   # Black hole mass
+a_field = ti.field(dtype=ti.f32, shape=())   # Spin parameter (a)
+disk_brightness = ti.field(dtype=ti.f32, shape=())
+max_steps_field = ti.field(dtype=ti.i32, shape=())
+time_field = ti.field(dtype=ti.f32, shape=())
+dt_field = ti.field(dtype=ti.f32, shape=())
+sim_speed = ti.field(dtype=ti.f32, shape=())
+overlay_enabled = ti.field(dtype=ti.i32, shape=())
+disco_mode = ti.field(dtype=ti.i32, shape=())
 
-# 2D Projected Screen State (Each 3D particle produces a primary & secondary lensed image)
-screen_pos = ti.Vector.field(2, dtype=ti.f32, shape=2 * num_particles)
-screen_color = ti.Vector.field(3, dtype=ti.f32, shape=2 * num_particles)
-screen_active = ti.field(dtype=ti.i32, shape=2 * num_particles)
+# Render buffers
+hdr_buffer = ti.Vector.field(3, dtype=ti.f32, shape=(res_w, res_h))
+pixels = ti.Vector.field(3, dtype=ti.f32, shape=(res_w, res_h))
 
-# Single-element fields for rendering the event horizon shadow center
-bh_center = ti.Vector.field(2, dtype=ti.f32, shape=1)
-bh_color = ti.Vector.field(3, dtype=ti.f32, shape=1)
+# Particle System Fields
+part_pos = ti.Vector.field(3, dtype=ti.f32, shape=max_particles)
+part_vel = ti.Vector.field(3, dtype=ti.f32, shape=max_particles)
+part_color = ti.Vector.field(3, dtype=ti.f32, shape=max_particles)
+part_active = ti.field(dtype=ti.i32, shape=max_particles)
+part_type = ti.field(dtype=ti.i32, shape=max_particles)  # 0: Planet, 1: Gas Cloud Particle, 2: Star, 3: Signal Photon
+part_age = ti.field(dtype=ti.f32, shape=max_particles)
+part_max_age = ti.field(dtype=ti.f32, shape=max_particles)
+part_proper_time = ti.field(dtype=ti.f32, shape=max_particles)
+part_last_emit = ti.field(dtype=ti.f32, shape=max_particles)
 
-# Initialize Black Hole center screen fields
-bh_center[0] = ti.Vector([0.5, 0.5])
-bh_color[0] = ti.Vector([0.0, 0.0, 0.0])
+# Particle Trails (16 points per particle)
+part_trail = ti.Vector.field(3, dtype=ti.f32, shape=(max_particles, 16))
+part_trail_count = ti.field(dtype=ti.i32, shape=max_particles)
+
+# Physics constants
+G = 1.0
+c = 1.0
+
+# Initialize default parameter values
+M_field[None] = 1.0
+a_field[None] = 0.85
+disk_brightness[None] = 1.5
+max_steps_field[None] = 90  # Increased default integration steps for higher accuracy
+time_field[None] = 0.0
+dt_field[None] = 0.016      # Smaller time-step for orbital integration stability
+sim_speed[None] = 1.0
+overlay_enabled[None] = 1
+disco_mode[None] = 0
 
 # ==========================================
-# MATH & VISUALIZATION HELPER FUNCTIONS
+# GENERAL RELATIVITY UTILITIES (KERNELS & FUNCTIONS)
 # ==========================================
+
 @ti.func
-def get_particle_color(type_: ti.i32, temp_val: ti.f32, age_val: ti.f32):
-    """Maps physical temperature and age to a cinematic emission color palette."""
+def calc_r_isco_ti(M, a):
+    """Calculates the Innermost Stable Circular Orbit (ISCO) in Kerr spacetime."""
+    r_isco = 6.0 * M
+    if ti.abs(a) > 1e-4:
+        sgn = 1.0
+        if a < 0.0:
+            sgn = -1.0
+        abs_a = ti.abs(a)
+        if abs_a > 0.999 * M:
+            abs_a = 0.999 * M
+        
+        val_term = 1.0 - abs_a*abs_a / (M*M)
+        term1 = ti.pow(ti.max(1e-5, val_term), 1.0 / 3.0)
+        term2 = ti.pow(1.0 + abs_a / M, 1.0 / 3.0) + ti.pow(ti.max(1e-5, 1.0 - abs_a / M), 1.0 / 3.0)
+        Z1 = 1.0 + term1 * term2
+        Z2 = ti.sqrt(3.0 * abs_a*abs_a / (M*M) + Z1*Z1)
+        
+        r_isco = M * (3.0 + Z2 - sgn * ti.sqrt(ti.max(0.0, (3.0 - Z1) * (3.0 + Z1 + 2.0 * Z2))))
+    return r_isco
+
+@ti.func
+def get_r(pos, a):
+    """Computes the Boyer-Lindquist radial coordinate r from Cartesian Kerr-Schild coordinates."""
+    x, y, z = pos.x, pos.y, pos.z
+    a2 = a * a
+    R2 = x*x + y*y + z*z
+    val = R2 - a2
+    r2 = 0.5 * (val + ti.sqrt(val*val + 4.0 * a2 * z*z + 1e-5))
+    return ti.sqrt(r2 + 1e-5)
+
+@ti.func
+def evaluate_H(pos, p, M, a):
+    """Kerr-Schild Hamiltonian for a photon (massless geodesic). H = 0 defines physical rays."""
+    x, y, z = pos.x, pos.y, pos.z
+    a2 = a * a
+    r = get_r(pos, a)
+    r2 = r * r
+    
+    f = (2.0 * M * r * r2) / (r2 * r2 + a2 * z * z + 1e-5)
+    
+    l_vec = ti.Vector([
+        (r * x + a * y) / (r2 + a2 + 1e-5),
+        (r * y - a * x) / (r2 + a2 + 1e-5),
+        z / (r + 1e-5)
+    ])
+    
+    l_dot_p = l_vec.dot(p)
+    p_sq = p.dot(p)
+    
+    return 0.5 * (p_sq - 1.0 - f * (1.0 + l_dot_p) * (1.0 + l_dot_p))
+
+@ti.func
+def get_dH_dp(pos, p, M, a):
+    """Analytical derivative of Hamiltonian with respect to momentum p."""
+    x, y, z = pos.x, pos.y, pos.z
+    a2 = a * a
+    r = get_r(pos, a)
+    r2 = r * r
+    f = (2.0 * M * r * r2) / (r2 * r2 + a2 * z * z + 1e-5)
+    l_vec = ti.Vector([
+        (r * x + a * y) / (r2 + a2 + 1e-5),
+        (r * y - a * x) / (r2 + a2 + 1e-5),
+        z / (r + 1e-5)
+    ])
+    l_dot_p = l_vec.dot(p)
+    return p - f * (1.0 + l_dot_p) * l_vec
+
+@ti.func
+def get_dH_dx(pos, p, M, a):
+    """Finite difference derivative of Hamiltonian with respect to position x."""
+    eps = 1e-3
+    dH_dx = ti.Vector([0.0, 0.0, 0.0])
+    for i in ti.static(range(3)):
+        pos_p = pos
+        pos_m = pos
+        pos_p[i] += eps
+        pos_m[i] -= eps
+        h_p = evaluate_H(pos_p, p, M, a)
+        h_m = evaluate_H(pos_m, p, M, a)
+        dH_dx[i] = (h_p - h_m) / (2.0 * eps)
+    return dH_dx
+
+@ti.func
+def step_geodesic_rk4(pos, p, M, a, step_size):
+    """Evolves the photon coordinate position and momentum using Runge-Kutta 4 integration."""
+    x1, p1 = pos, p
+    dx1 = get_dH_dp(x1, p1, M, a)
+    dp1 = -get_dH_dx(x1, p1, M, a)
+    
+    x2 = pos + 0.5 * step_size * dx1
+    p2 = p + 0.5 * step_size * dp1
+    dx2 = get_dH_dp(x2, p2, M, a)
+    dp2 = -get_dH_dx(x2, p2, M, a)
+    
+    x3 = pos + 0.5 * step_size * dx2
+    p3 = p + 0.5 * step_size * dp2
+    dx3 = get_dH_dp(x3, p3, M, a)
+    dp3 = -get_dH_dx(x3, p3, M, a)
+    
+    x4 = pos + step_size * dx3
+    p4 = p + step_size * dp3
+    dx4 = get_dH_dp(x4, p4, M, a)
+    dp4 = -get_dH_dx(x4, p4, M, a)
+    
+    pos_next = pos + (step_size / 6.0) * (dx1 + 2.0*dx2 + 2.0*dx3 + dx4)
+    p_next = p + (step_size / 6.0) * (dp1 + 2.0*dp2 + 2.0*dp3 + dp4)
+    
+    return pos_next, p_next
+
+@ti.func
+def get_blackbody_color(T):
+    """Maps physical observer temperature T to a high-fidelity thermal emission color."""
     col = ti.Vector([0.0, 0.0, 0.0])
-    if type_ == 0:
-        # Accretion Disk: Hot thermal blackbody approximation
-        t = temp_val / T_max
-        if t < 0.15:
-            # Deep rust red
-            col = ti.Vector([0.45, 0.04, 0.01]) * (t / 0.15) + ti.Vector([0.05, 0.0, 0.0])
-        elif t < 0.45:
-            # Golden orange
-            frac = (t - 0.15) / 0.3
-            col = ti.Vector([0.45, 0.04, 0.01]) * (1.0 - frac) + ti.Vector([0.95, 0.45, 0.08]) * frac
-        elif t < 0.8:
-            # Dazzling yellow-white
-            frac = (t - 0.45) / 0.35
-            col = ti.Vector([0.95, 0.45, 0.08]) * (1.0 - frac) + ti.Vector([1.0, 0.96, 0.85]) * frac
-        else:
-            # Electric cyan-blue
-            frac = (t - 0.8) / 0.2
-            col = ti.Vector([1.0, 0.96, 0.85]) * (1.0 - frac) + ti.Vector([0.25, 0.65, 1.0]) * frac
-    elif type_ == 1:
-        # Relativistic Polar Jets: Blue/cyan -> Neon Purple -> Fading Magenta
-        life = age_val / 20.0
-        if life < 0.25:
-            frac = life / 0.25
-            col = ti.Vector([1.0, 1.0, 1.0]) * (1.0 - frac) + ti.Vector([0.15, 0.85, 1.0]) * frac
-        elif life < 0.7:
-            frac = (life - 0.25) / 0.45
-            col = ti.Vector([0.15, 0.85, 1.0]) * (1.0 - frac) + ti.Vector([0.65, 0.1, 0.95]) * frac
-        else:
-            frac = (life - 0.7) / 0.3
-            col = ti.Vector([0.65, 0.1, 0.95]) * (1.0 - frac) * (1.0 - frac)
+    if T < 0.15:
+        col = ti.Vector([0.45, 0.03, 0.0]) * (T / 0.15)
+    elif T < 0.4:
+        frac = (T - 0.15) / 0.25
+        col = ti.Vector([0.45, 0.03, 0.0]) * (1.0 - frac) + ti.Vector([0.98, 0.42, 0.04]) * frac
+    elif T < 0.8:
+        frac = (T - 0.4) / 0.4
+        col = ti.Vector([0.98, 0.42, 0.04]) * (1.0 - frac) + ti.Vector([1.0, 0.96, 0.82]) * frac
     else:
-        # Background Stars: Deep blue-white, warm amber, and white
-        # Star properties are seeded at setup using the temperature field as an index
-        star_type = temp_val
-        if star_type < 0.3:
-            col = ti.Vector([0.4, 0.6, 1.0]) * 0.9 # Class O/B (Blue)
-        elif star_type < 0.6:
-            col = ti.Vector([1.0, 0.95, 0.9])     # Class F/G (White)
-        else:
-            col = ti.Vector([1.0, 0.7, 0.45]) * 0.8 # Class K/M (Amber)
+        frac = ti.min(1.0, (T - 0.8) / 1.5)
+        col = ti.Vector([1.0, 0.96, 0.82]) * (1.0 - frac) + ti.Vector([0.22, 0.58, 1.0]) * frac
     return col
 
 @ti.func
-def respawn_disk_particle(i: ti.i32):
-    """Respawns a particle at a random radius in the accretion disk."""
-    p_type[i] = 0
-    u = ti.random()
-    r = r_in + (r_out - r_in) * (u * u) # Square density profile (denser inwards)
-    theta = ti.random() * 2.0 * math.pi
-    z = (ti.random() - 0.5) * 0.12 * r # Thin flaring disk geometry
-    
-    pos[i] = ti.Vector([r * ti.cos(theta), r * ti.sin(theta), z])
-    
-    # Target velocity for circular Keplerian orbit in Paczynski-Wiita potential
-    # vc = sqrt(G*M*r) / (r - rs)
-    vc = ti.sqrt(G * M * r) / (r - rs + 1e-3)
-    
-    # Add minor random velocities for dynamic 3D puffiness
-    perturb = 0.04 * vc
-    vx = -vc * ti.sin(theta) + (ti.random() - 0.5) * perturb
-    vy = vc * ti.cos(theta) + (ti.random() - 0.5) * perturb
-    vz = (ti.random() - 0.5) * perturb
-    
-    vel[i] = ti.Vector([vx, vy, vz])
-    temp[i] = T_max * ti.pow(r_in / r, 0.75) # Thermal temperature gradient
-    age[i] = 0.0
+def hash3d(p):
+    """Deterministic 3D hash vector function for procedural stars and dust patterns."""
+    x = ti.sin(p.dot(ti.Vector([127.1, 311.7, 74.7]))) * 43758.5453123
+    y = ti.sin(p.dot(ti.Vector([269.5, 183.3, 246.1]))) * 43758.5453123
+    z = ti.sin(p.dot(ti.Vector([113.5, 271.9, 124.3]))) * 43758.5453123
+    return ti.Vector([x - ti.floor(x), y - ti.floor(y), z - ti.floor(z)])
 
 @ti.func
-def convert_to_jet(i: ti.i32):
-    """Converts an infalling particle into a relativistic polar jet particle."""
-    p_type[i] = 1
-    # Eject from either the North (+) or South (-) magnetic pole
-    z_sign = 1.0 if ti.random() < 0.5 else -1.0
-    r_spawn = rs * 1.05
-    theta = ti.random() * 2.0 * math.pi
+def get_star_color(d):
+    """Generates a highly realistic, organic multi-scale background starfield."""
+    color = ti.Vector([0.0, 0.0, 0.0])
     
-    # Spawn in a narrow collimated nozzle
-    pos[i] = ti.Vector([
-        r_spawn * ti.cos(theta) * 0.08,
-        r_spawn * ti.sin(theta) * 0.08,
-        z_sign * r_spawn
-    ])
-    
-    v_spread = 0.05 * v_jet
-    vel[i] = ti.Vector([
-        (ti.random() - 0.5) * v_spread,
-        (ti.random() - 0.5) * v_spread,
-        z_sign * v_jet * (0.85 + 0.15 * ti.random())
-    ])
-    temp[i] = T_max * 1.6
-    age[i] = 0.0
+    # Scale 1: Tiny background stars (high density)
+    grid1 = ti.floor(d * 240.0)
+    h1 = hash3d(grid1)
+    if h1.x > 0.982:
+        star_dir = (grid1 + h1) / 240.0
+        star_dir = star_dir.normalized()
+        dot_val = d.dot(star_dir)
+        if dot_val > 0.9996:
+            size = (dot_val - 0.9996) / 0.0004
+            intensity = ti.pow(size, 8.0) * (0.3 + 1.2 * h1.y)
+            col = ti.Vector([0.9, 0.95, 1.0])
+            if h1.z < 0.2:
+                col = ti.Vector([0.5, 0.72, 1.0])  # Hot blue star
+            elif h1.z > 0.8:
+                col = ti.Vector([1.0, 0.65, 0.5])  # Cool amber star
+            color += col * intensity
+            
+    # Scale 2: Bright, prominent stars (low density)
+    grid2 = ti.floor(d * 90.0)
+    h2 = hash3d(grid2)
+    if h2.x > 0.994:
+        star_dir = (grid2 + h2) / 90.0
+        star_dir = star_dir.normalized()
+        dot_val = d.dot(star_dir)
+        if dot_val > 0.9982:
+            size = (dot_val - 0.9982) / 0.0018
+            intensity = ti.pow(size, 6.0) * (2.0 + 7.0 * h2.y)
+            col = ti.Vector([1.0, 1.0, 1.0])
+            if h2.z < 0.3:
+                col = ti.Vector([0.42, 0.62, 1.0])
+            elif h2.z > 0.7:
+                col = ti.Vector([1.0, 0.55, 0.32])
+            color += col * intensity
+            
+    return color
+
+@ti.func
+def aces_tonemap(x):
+    """Applies filmic ACES tone mapping to raw HDR colors for premium visual output."""
+    a = 2.51
+    b = 0.03
+    c = 2.43
+    d = 0.59
+    e = 0.14
+    return ti.max(0.0, ti.min(1.0, (x*(a*x+b))/(x*(c*x+d)+e)))
 
 # ==========================================
-# SIMULATION INITIALIZATION KERNEL
+# MAIN VOLUMETRIC RENDERING KERNELS
 # ==========================================
-@ti.kernel
-def init_simulation():
-    # Initialize Accretion Disk Particles
-    for i in range(num_disk):
-        respawn_disk_particle(i)
-        
-    # Initialize Jet Particles (dormant at first)
-    for i in range(num_disk, num_disk + num_jets):
-        convert_to_jet(i)
-        age[i] = ti.random() * 20.0 # Stagger ages to smooth flow
-        
-    # Initialize Background Stars
-    for i in range(num_disk + num_jets, num_particles):
-        p_type[i] = 2
-        
-        # Sample points uniformly on a far celestial sphere
-        z_hemi = 2.0 * ti.random() - 1.0
-        phi = 2.0 * math.pi * ti.random()
-        r_star = 160.0
-        r_xy = ti.sqrt(1.0 - z_hemi**2)
-        
-        pos[i] = ti.Vector([
-            r_star * r_xy * ti.cos(phi),
-            r_star * r_xy * ti.sin(phi),
-            r_star * z_hemi
-        ])
-        vel[i] = ti.Vector([0.0, 0.0, 0.0])
-        temp[i] = ti.random() # Used as star spectral classification index
-        age[i] = 0.0
 
-# ==========================================
-# CORE PHYSICS STEP KERNEL
-# ==========================================
 @ti.kernel
-def update_physics(mouse_active: ti.i32, mouse_pos_world: ti.types.vector(3, ti.f32)):
-    dt_val = dt[None]
-    
-    for i in range(num_particles):
-        p_t = p_type[i]
-        if p_t == 2:
-            # Stars are static on the sky sphere
-            continue
-            
-        x = pos[i]
-        v = vel[i]
-        r = x.norm()
-        
-        # 1. Horizon Check (Absorption)
-        if r < 1.04 * rs:
-            if p_t == 0:
-                respawn_disk_particle(i)
-            else:
-                convert_to_jet(i)
-            continue
-            
-        # 2. Gravity Force (Paczynski-Wiita General Relativity potential)
-        # a_grav = - GM / (r - rs)^2 * x / r
-        a = - (G * M) / ((r - rs + 1e-3) ** 2) * (x / (r + 1e-3))
-        
-        # 3. Mouse Interaction (Localized black hole / passing star perturbation)
-        if mouse_active == 1:
-            diff = mouse_pos_world - x
-            dist = diff.norm()
-            if dist < 22.0:
-                # Add strong pull to mouse coordinate
-                a_mouse = 0.9 * G * M / (dist * dist + 0.1) * (diff / (dist + 1e-3))
-                a += a_mouse
-                
-        # 4. Accretion Disk Shear & Viscosity
-        if p_t == 0:
-            phi_angle = ti.atan2(x.y, x.x)
-            
-            # Keplerian orbital velocity in PW potential
-            vc = ti.sqrt(G * M * r) / (r - rs + 1e-3)
-            vc_vec = ti.Vector([-vc * ti.sin(phi_angle), vc * ti.cos(phi_angle), 0.0])
-            
-            # Viscous damping pulls the particle's speed toward circular Keplerian flow
-            a_visc = (vc_vec - v) / tau
-            a += a_visc
-            
-            # Shear heating: Friction converts orbital energy to thermal energy
-            visc_diss = (vc_vec - v).norm_sqr() / tau
-            temp[i] = ti.max(0.1, ti.min(T_max * 1.5, temp[i] + 0.015 * visc_diss))
-            
-            # Radiative cooling relaxes temperature back to local equilibrium profile
-            t_equil = T_max * ti.pow(r_in / r, 0.75)
-            temp[i] += (t_equil - temp[i]) * 0.015
-            
-            # Relativistic Jet Spawning Check (particles close to the horizon can launch)
-            if r < 1.7 * rs and jets_enabled[None] == 1:
-                if ti.random() < 0.006: # Probability of magnetic redirection
-                    convert_to_jet(i)
-                    continue
-                    
-            # Out of bounds check
-            if r > r_out * 1.4:
-                respawn_disk_particle(i)
-                continue
-                
-        # 5. Polar Jet Dynamics
-        else:
-            # Magnetic Collimation: faint pull back toward the rotation axis (Z-axis)
-            r_xy = ti.sqrt(x.x**2 + x.y**2 + 1e-3)
-            a_collim = -0.065 * v.norm() * ti.Vector([x.x, x.y, 0.0]) / r_xy
-            a += a_collim
-            
-            # Lifecycle decay
-            age[i] += dt_val
-            if age[i] > 20.0:
-                respawn_disk_particle(i)
-                continue
-                
-        # 6. Integration (Semi-implicit Euler)
-        v_new = v + a * dt_val
-        
-        # Relativistic speed limit: nothing moves faster than light speed c
-        v_speed = v_new.norm()
-        if v_speed > 0.98 * c:
-            v_new = v_new * (0.98 * c / v_speed)
-            
-        x_new = x + v_new * dt_val
-        
-        # Write state back
-        pos[i] = x_new
-        vel[i] = v_new
-
-# ==========================================
-# RELATIVISTIC LENSING PROJECTION KERNEL
-# ==========================================
-@ti.kernel
-def project_lensing(
+def raytrace_black_hole(
     cam_pos: ti.types.vector(3, ti.f32),
     cam_fwd: ti.types.vector(3, ti.f32),
     cam_right: ti.types.vector(3, ti.f32),
     cam_up: ti.types.vector(3, ti.f32),
-    aspect: ti.f32,
     fov_scale: ti.f32
 ):
-    for i in range(num_particles):
-        x = pos[i]
+    """Performs backward geodesic raymarching with 3D volumetric accretion disk integration."""
+    M = M_field[None]
+    a = a_field[None]
+    r_horizon = M + ti.sqrt(ti.max(0.0, M*M - a*a))
+    r_in = calc_r_isco_ti(M, a)
+    r_out = 16.0 * M
+    
+    for px, py in hdr_buffer:
+        # Screen space coordinates normalized
+        u = (2.0 * (px + 0.5) / res_w - 1.0) * aspect / fov_scale
+        v = (2.0 * (py + 0.5) / res_h - 1.0) / fov_scale
+        
+        # Camera ray setup
+        ray_dir = (cam_fwd + u * cam_right + v * cam_up).normalized()
+        pos = cam_pos
+        p = ray_dir  # Ray momentum
+        
+        accum_color = ti.Vector([0.0, 0.0, 0.0])
+        transmit = 1.0
+        
+        steps = 0
+        max_steps = max_steps_field[None]
+        base_step = 0.28
+        
+        escaped = False
+        absorbed = False
+        
+        while steps < max_steps and transmit > 0.015:
+            r_val = pos.norm()
+            
+            # Horizon check (singularity capture)
+            if r_val < 1.008 * r_horizon:
+                absorbed = True
+                break
+                
+            # Boundary check (escaped to infinity)
+            if r_val > 45.0:
+                escaped = True
+                break
+                
+            # Adaptive step size: ultra-high integration precision near the horizon
+            h = base_step * ti.max(0.015, ti.min(1.0, r_val / 9.0))
+            
+            pos_next, p_next = step_geodesic_rk4(pos, p, M, a, h)
+            
+            # 3D Volumetric Accretion Disk Integration
+            # We integrate density, absorption, and color along the ray inside the disk envelope
+            if r_in < r_val < r_out:
+                # Flared disk height geometry (gets thicker at larger radii)
+                h_disk = 0.042 * r_val
+                z_factor = ti.exp(-pos.z * pos.z / (2.0 * h_disk * h_disk + 1e-4))
+                
+                # Density profiles: denser near the event horizon
+                r_factor = ti.pow(r_in / r_val, 1.25)
+                
+                # Circular Keplerian angular velocity
+                omega = ti.sqrt(M) / (r_val * ti.sqrt(r_val) + a * ti.sqrt(M) + 1e-4)
+                
+                # Procedural plasma turbulence (fBm-like rotation waves)
+                phi = ti.atan2(pos.y, pos.x)
+                rot = phi - omega * time_field[None] * 2.0
+                n1 = ti.sin(6.0 * rot + 3.0 * ti.log(r_val))
+                n2 = ti.sin(12.0 * rot - 5.0 * ti.log(r_val))
+                n3 = ti.sin(24.0 * rot + 8.0 * ti.log(r_val))
+                noise = 0.35 + 0.65 * (0.6 * n1 + 0.3 * n2 + 0.1 * n3)
+                
+                # Combine factors for final local gas density
+                step_density = z_factor * r_factor * noise * 0.48
+                opacity = ti.min(0.99, step_density * h)
+                
+                if opacity > 1e-4:
+                    # Relativistic local Doppler factors
+                    v_disk = ti.Vector([-omega * pos.y, omega * pos.x, 0.0])
+                    f_val = (2.0 * M * r_val * r_val) / (r_val**4 + a*a * pos.z * pos.z + 1e-5)
+                    g_tt = -1.0 + f_val
+                    redshift = ti.sqrt(ti.max(1e-5, -g_tt))
+                    
+                    # Aberration speed
+                    v_speed = v_disk.norm()
+                    sr_factor = ti.sqrt(ti.max(1e-5, 1.0 - v_speed*v_speed))
+                    
+                    # Doppler redshift + beaming factor
+                    g = redshift * sr_factor / (1.0 + v_disk.dot(p.normalized()) + 1e-5)
+                    
+                    # Thermal gradient
+                    T = 1.8 * ti.pow(r_in / r_val, 0.75)
+                    T_obs = g * T
+                    disk_color = get_blackbody_color(T_obs)
+                    
+                    intensity = ti.pow(g, 3.5) * disk_brightness[None]
+                    
+                    # Additive alpha blending through volume
+                    accum_color += transmit * disk_color * intensity * opacity
+                    transmit *= (1.0 - opacity)
+                    
+            # Volumetric gas halo/dust scattering near horizon
+            dust_density = 0.012 * ti.exp(-ti.abs(pos.z) / (0.35 * r_val + 0.1)) / (r_val * r_val + 0.1)
+            if dust_density > 1e-5:
+                dust_temp = 0.75 * ti.pow(r_horizon / r_val, 0.5)
+                dust_color = ti.Vector([0.95, 0.4, 0.12]) * get_blackbody_color(dust_temp)
+                accum_color += transmit * dust_color * dust_density * h
+                transmit *= ti.max(0.0, 1.0 - dust_density * h)
+                
+            pos = pos_next
+            p = p_next
+            steps += 1
+            
+        if escaped:
+            # Sample lensed multi-scale background starfield
+            accum_color += transmit * get_star_color(p.normalized())
+        elif absorbed:
+            accum_color += transmit * ti.Vector([0.0, 0.0, 0.0])
+            
+        hdr_buffer[px, py] = accum_color
+
+# ==========================================
+# INTERACTIVE PARTICLES & TRAILS
+# ==========================================
+
+@ti.func
+def project_lensed_pos(p_pos, cam_pos, cam_fwd, cam_right, cam_up, fov_scale, aspect_val, D_cam, M):
+    """Calculates screen NDC coordinate for a 3D coordinate point under point-mass lensing."""
+    p_vec = p_pos - cam_pos
+    df = p_vec.dot(cam_fwd)
+    u_ndc, v_ndc = -10.0, -10.0
+    visible = 0
+    
+    if df > 0.1:
+        dr = p_vec.dot(cam_right)
+        du = p_vec.dot(cam_up)
+        
+        u_rel = fov_scale * dr / df
+        v_rel = fov_scale * du / df
+        
+        R_unlensed = ti.sqrt(u_rel**2 + v_rel**2 + 1e-6)
+        u_dir = u_rel / R_unlensed
+        v_dir = v_rel / R_unlensed
+        
+        theta_cam = ti.atan2(R_unlensed, fov_scale)
+        cos_theta = p_pos.dot(cam_pos) / (p_pos.norm() * D_cam + 1e-4)
+        
+        S_lens = 0.5 * (1.0 - cos_theta)
+        # Einstein ring radius approximation
+        theta_E_sq = (4.0 * M * p_pos.norm()) / (D_cam * (df + 1e-3)) * S_lens
+        
+        theta_lensed = 0.5 * (theta_cam + ti.sqrt(theta_cam**2 + 4.0 * theta_E_sq))
+        
+        R_l = fov_scale * ti.tan(theta_lensed)
+        u_ndc = 0.5 + (R_l * u_dir) / aspect_val
+        v_ndc = 0.5 + (R_l * v_dir)
+        visible = 1
+        
+    return ti.Vector([u_ndc, v_ndc]), visible
+
+@ti.func
+def draw_splash(px: ti.i32, py: ti.i32, col: ti.types.vector(3, ti.f32), p_type: ti.i32):
+    """Draws particle splashes on the HDR frame buffer with custom styling/radii."""
+    if p_type == 2:  # Star (glowy splash)
+        for dx in range(-1, 2):
+            for dy in range(-1, 2):
+                x, y = px + dx, py + dy
+                if 0 <= x < res_w and 0 <= y < res_h:
+                    factor = 1.0 if (dx == 0 and dy == 0) else 0.35
+                    hdr_buffer[x, y] += col * factor
+    elif p_type == 0:  # Planet (solid splash)
+        for dx in range(-1, 2):
+            for dy in range(-1, 2):
+                x, y = px + dx, py + dy
+                if 0 <= x < res_w and 0 <= y < res_h:
+                    if dx*dx + dy*dy <= 1:
+                        factor = 1.0 if (dx == 0 and dy == 0) else 0.45
+                        hdr_buffer[x, y] += col * factor
+    else:  # Gas cloud (soft single pixel) or signal photon
+        if 0 <= px < res_w and 0 <= py < res_h:
+            hdr_buffer[px, py] += col * 0.9
+
+@ti.kernel
+def draw_particles_to_buffer(
+    cam_pos: ti.types.vector(3, ti.f32),
+    cam_fwd: ti.types.vector(3, ti.f32),
+    cam_right: ti.types.vector(3, ti.f32),
+    cam_up: ti.types.vector(3, ti.f32),
+    fov_scale: ti.f32
+):
+    """Projects and renders all active simulation test particles and their trails."""
+    M = M_field[None]
+    D_cam = cam_pos.norm()
+    
+    for i in range(max_particles):
+        if part_active[i] == 0:
+            continue
+            
+        p_pos = part_pos[i]
+        p_type = part_type[i]
+        p_col = part_color[i]
+        
+        # Render the particle itself
+        u_ndc, visible = project_lensed_pos(p_pos, cam_pos, cam_fwd, cam_right, cam_up, fov_scale, aspect, D_cam, M)
+        if visible == 1 and 0.0 <= u_ndc.x <= 1.0 and 0.0 <= u_ndc.y <= 1.0:
+            px = int(u_ndc.x * res_w)
+            py = int(u_ndc.y * res_h)
+            draw_splash(px, py, p_col, p_type)
+            
+        # Render trails
+        if overlay_enabled[None] == 1 or p_type == 0:
+            t_count = part_trail_count[i]
+            for t_idx in range(t_count):
+                t_pos = part_trail[i, t_idx]
+                tu_ndc, t_vis = project_lensed_pos(t_pos, cam_pos, cam_fwd, cam_right, cam_up, fov_scale, aspect, D_cam, M)
+                if t_vis == 1 and 0.0 <= tu_ndc.x <= 1.0 and 0.0 <= tu_ndc.y <= 1.0:
+                    tpx = int(tu_ndc.x * res_w)
+                    tpy = int(tu_ndc.y * res_h)
+                    trail_opacity = 0.35 * (1.0 - t_idx / 16.0)
+                    hdr_buffer[tpx, tpy] += p_col * trail_opacity
+
+# ==========================================
+# SCIENTIFIC OVERLAYS AND FRAME RESOLVE
+# ==========================================
+
+@ti.kernel
+def draw_scientific_overlays(
+    cam_pos: ti.types.vector(3, ti.f32),
+    cam_fwd: ti.types.vector(3, ti.f32),
+    cam_right: ti.types.vector(3, ti.f32),
+    cam_up: ti.types.vector(3, ti.f32),
+    fov_scale: ti.f32
+):
+    """Draws event horizon, photon sphere, and ISCO rings on the equatorial plane."""
+    if overlay_enabled[None] == 1:
+        M = M_field[None]
+        a = a_field[None]
+        r_hor = M + ti.sqrt(ti.max(0.0, M*M - a*a))
+        r_ph = 3.0 * M
+        r_isco = calc_r_isco_ti(M, a)
+        
+        D_cam = cam_pos.norm()
+        
+        for i in range(120):
+            phi = 2.0 * math.pi * i / 120.0
+            
+            p_hor = ti.Vector([r_hor * ti.cos(phi), r_hor * ti.sin(phi), 0.0])
+            p_ph = ti.Vector([r_ph * ti.cos(phi), r_ph * ti.sin(phi), 0.0])
+            p_isco = ti.Vector([r_isco * ti.cos(phi), r_isco * ti.sin(phi), 0.0])
+            
+            # Event Horizon Overlay (Red)
+            u_hor, v_hor = project_lensed_pos(p_hor, cam_pos, cam_fwd, cam_right, cam_up, fov_scale, aspect, D_cam, M)
+            if v_hor == 1 and 0.0 <= u_hor.x <= 1.0 and 0.0 <= u_hor.y <= 1.0:
+                hdr_buffer[int(u_hor.x * res_w), int(u_hor.y * res_h)] = ti.Vector([1.0, 0.15, 0.05]) * 4.0
+                
+            # Photon Sphere Overlay (Gold/Yellow)
+            u_ph, v_ph = project_lensed_pos(p_ph, cam_pos, cam_fwd, cam_right, cam_up, fov_scale, aspect, D_cam, M)
+            if v_ph == 1 and 0.0 <= u_ph.x <= 1.0 and 0.0 <= u_ph.y <= 1.0:
+                hdr_buffer[int(u_ph.x * res_w), int(u_ph.y * res_h)] = ti.Vector([1.0, 0.72, 0.05]) * 3.0
+                
+            # ISCO Overlay (Cyan)
+            u_isco, v_isco = project_lensed_pos(p_isco, cam_pos, cam_fwd, cam_right, cam_up, fov_scale, aspect, D_cam, M)
+            if v_isco == 1 and 0.0 <= u_isco.x <= 1.0 and 0.0 <= u_isco.y <= 1.0:
+                hdr_buffer[int(u_isco.x * res_w), int(u_isco.y * res_h)] = ti.Vector([0.05, 0.75, 1.0]) * 3.0
+
+@ti.kernel
+def resolve_frame():
+    """Converts the raw HDR colors to ACES tonemapped 8-bit visual colors."""
+    for x, y in pixels:
+        hdr_col = hdr_buffer[x, y]
+        
+        if disco_mode[None] == 1:
+            t = time_field[None] * 0.8
+            r = hdr_col.x * (0.5 + 0.5 * ti.sin(t)) + hdr_col.y * (0.5 + 0.5 * ti.cos(t))
+            g = hdr_col.y * (0.5 + 0.5 * ti.sin(t + 2.08)) + hdr_col.z * (0.5 + 0.5 * ti.cos(t + 2.08))
+            b = hdr_col.z * (0.5 + 0.5 * ti.sin(t + 4.16)) + hdr_col.x * (0.5 + 0.5 * ti.cos(t + 4.16))
+            hdr_col = ti.Vector([r, g, b])
+            
+        pixels[x, y] = aces_tonemap(hdr_col)
+
+# ==========================================
+# PHYSICS INTEGRATOR & SPONSER KERNELS
+# ==========================================
+
+@ti.kernel
+def update_particles_kernel():
+    """Evolves coordinates of active test particles under post-Newtonian gravity and frame-dragging."""
+    M = M_field[None]
+    a = a_field[None]
+    dt_val = dt_field[None] * sim_speed[None]
+    r_hor = M + ti.sqrt(ti.max(0.0, M*M - a*a))
+    
+    for i in range(max_particles):
+        if part_active[i] == 0:
+            continue
+            
+        x = part_pos[i]
+        v = part_vel[i]
         r = x.norm()
         
-        # Vector from camera to particle
-        p = x - cam_pos
-        df = p.dot(cam_fwd)
+        # Capture check (Event horizon absorption is final)
+        if r < 1.01 * r_hor:
+            part_active[i] = 0
+            continue
+            
+        # Exceeded lifetime (useful for short-lived gas or signals)
+        part_age[i] += dt_val
+        if part_age[i] > part_max_age[i]:
+            part_active[i] = 0
+            continue
+            
+        # Post-Newtonian Schwarzschild Schwarzschild acceleration
+        L = x.cross(v)
+        L2 = L.norm_sqr()
+        a_pn = - (G * M) / (r * r * r + 1e-5) * x * (1.0 + 3.0 * L2 / (r * r + 1e-5))
         
-        # Reset image rendering slots
-        screen_active[2 * i] = 0
-        screen_active[2 * i + 1] = 0
+        # Kerr frame-dragging (Lense-Thirring effect gravitomagnetic force)
+        a_spin = ti.Vector([0.0, 0.0, a])
+        n_rad = x / (r + 1e-5)
+        B_gm = (G * M) / (r * r * r + 1e-5) * (3.0 * a_spin.dot(n_rad) * n_rad - a_spin)
+        a_drag = 2.0 * v.cross(B_gm)
         
-        # Only render if particle is in front of the camera plane
-        if df > 0.1:
-            dr = p.dot(cam_right)
-            du = p.dot(cam_up)
-            
-            # Map perspective projection to normalized screen coordinates
-            u_rel = fov_scale * dr / df
-            v_rel = fov_scale * du / df
-            
-            R_unlensed = ti.sqrt(u_rel**2 + v_rel**2 + 1e-6)
-            u_dir = u_rel / R_unlensed
-            v_dir = v_rel / R_unlensed
-            
-            # Angular offset at the camera relative to target vector
-            theta_cam = ti.atan2(R_unlensed, fov_scale)
-            
-            # Polar angle theta at the black hole relative to camera vector
-            cos_theta = x.dot(cam_pos) / (r * cam_pos.norm() + 1e-4)
-            theta = ti.acos(ti.max(-1.0, ti.min(1.0, cos_theta)))
-            
-            # Lensing Strength view factor (maximum behind black hole, zero in front)
-            S_lens = 0.5 * (1.0 - cos_theta)
-            
-            # Angular Einstein Radius squared
-            D_cam = cam_pos.norm()
-            theta_E_sq = (2.0 * rs * r) / (D_cam * (df + 1e-3)) * S_lens
-            theta_E = ti.sqrt(theta_E_sq + 1e-5)
-            
-            # Solve point-mass lensing equation: theta_l^2 - theta_c * theta_l - theta_E^2 = 0
-            theta_lensed_1 = 0.5 * (theta_cam + ti.sqrt(theta_cam**2 + 4.0 * theta_E_sq)) # Primary
-            theta_lensed_2 = 0.5 * (theta_cam - ti.sqrt(theta_cam**2 + 4.0 * theta_E_sq)) # Secondary (negative)
-            
-            # Base color computation
-            base_col = get_particle_color(p_type[i], temp[i], age[i])
-            
-            # Gravitational Lensing Magnification / Brightness scale
-            y = theta_cam / (theta_E + 1e-4)
-            S_y = ti.sqrt(y**2 + 0.005)
-            mag_common = (y**2 + 2.0) / (2.0 * S_y * ti.sqrt(y**2 + 4.0))
-            
-            mu1 = mag_common + 0.5
-            mu1_clamped = ti.max(0.1, ti.min(4.0, mu1))
-            
-            mu2 = mag_common - 0.5
-            mu2_clamped = ti.max(0.0, ti.min(3.0, mu2))
-            
-            # --- Primary Image ---
-            R_l1 = fov_scale * ti.tan(theta_lensed_1)
-            u_ndc_1 = 0.5 + (R_l1 * u_dir) / aspect
-            v_ndc_1 = 0.5 + (R_l1 * v_dir)
-            
-            # Clip off-screen primary images
-            if 0.0 <= u_ndc_1 <= 1.0 and 0.0 <= v_ndc_1 <= 1.0:
-                screen_pos[2 * i] = ti.Vector([u_ndc_1, v_ndc_1])
-                screen_color[2 * i] = base_col * mu1_clamped
-                screen_active[2 * i] = 1
-            else:
-                screen_pos[2 * i] = ti.Vector([-10.0, -10.0])
-                
-            # --- Secondary Image ---
-            # Secondary image is inverted (on the opposite side of the center)
-            # and is only visible when lensing is significant
-            if theta_E > 1e-3:
-                R_l2 = fov_scale * ti.tan(theta_lensed_2)
-                u_ndc_2 = 0.5 + (R_l2 * u_dir) / aspect
-                v_ndc_2 = 0.5 + (R_l2 * v_dir)
-                
-                # Clip off-screen secondary images and prevent them from entering shadow
-                if 0.0 <= u_ndc_2 <= 1.0 and 0.0 <= v_ndc_2 <= 1.0:
-                    screen_pos[2 * i + 1] = ti.Vector([u_ndc_2, v_ndc_2])
-                    # Give secondary images a relativistic color shift (blended red-shift)
-                    screen_color[2 * i + 1] = base_col * mu2_clamped * ti.Vector([0.96, 0.85, 0.8])
-                    screen_active[2 * i + 1] = 1
-                else:
-                    screen_pos[2 * i + 1] = ti.Vector([-10.0, -10.0])
-            else:
-                screen_pos[2 * i + 1] = ti.Vector([-10.0, -10.0])
+        a_total = a_pn + a_drag
+        
+        # Viscous damping / gas drag for plasma simulation (spirals inward more dynamically)
+        v_next = ti.Vector([0.0, 0.0, 0.0])
+        if part_type[i] == 1:
+            v_next = (v + a_total * dt_val) * (1.0 - 0.018 * dt_val)
         else:
-            # Clip particles completely behind camera
-            screen_pos[2 * i] = ti.Vector([-10.0, -10.0])
-            screen_pos[2 * i + 1] = ti.Vector([-10.0, -10.0])
+            v_next = v + a_total * dt_val
+            
+        # Speed limits for physical stability (c = 1.0 speed limit)
+        v_speed = v_next.norm()
+        if part_type[i] == 3:  # Massless photons must move strictly at speed of light
+            v_next = v_next.normalized()
+        else:
+            if v_speed > 0.98:
+                v_next = v_next * (0.98 / v_speed)
+                
+        x_next = x + v_next * dt_val
+        
+        # Update proper time for gravitational time dilation visualization
+        f_val = (2.0 * M * r * r) / (r**4 + a*a*x.z*x.z + 1e-5)
+        g_tt = -1.0 + f_val
+        dilation = ti.sqrt(ti.max(1e-5, -g_tt - v_next.norm_sqr()))
+        part_proper_time[i] += dt_val * dilation
+        
+        # Save trail coordinate history
+        t_count = part_trail_count[i]
+        if t_count < 16:
+            part_trail[i, t_count] = x
+            part_trail_count[i] = t_count + 1
+        else:
+            for j in range(15):
+                part_trail[i, j] = part_trail[i, j+1]
+            part_trail[i, 15] = x
+            
+        # Out of bounds boundary check
+        if x_next.norm() > 80.0:
+            part_active[i] = 0
+            continue
+            
+        part_pos[i] = x_next
+        part_vel[i] = v_next
 
+@ti.func
+def spawn_particle_func(
+    p_pos: ti.types.vector(3, ti.f32),
+    p_vel: ti.types.vector(3, ti.f32),
+    p_type: ti.i32,
+    p_col: ti.types.vector(3, ti.f32),
+    max_age: ti.f32
+):
+    """Finds an inactive particle index slot and initializes the particle."""
+    found = False
+    for i in range(max_particles):
+        if not found and part_active[i] == 0:
+            part_pos[i] = p_pos
+            part_vel[i] = p_vel
+            part_color[i] = p_col
+            part_type[i] = p_type
+            part_active[i] = 1
+            part_age[i] = 0.0
+            part_max_age[i] = max_age
+            part_proper_time[i] = 0.0
+            part_last_emit[i] = 0.0
+            part_trail_count[i] = 0
+            found = True
+
+@ti.kernel
+def spawn_particle_kernel(
+    p_pos: ti.types.vector(3, ti.f32),
+    p_vel: ti.types.vector(3, ti.f32),
+    p_type: ti.i32,
+    p_col: ti.types.vector(3, ti.f32),
+    max_age: ti.f32
+):
+    spawn_particle_func(p_pos, p_vel, p_type, p_col, max_age)
+
+@ti.kernel
+def clear_particles_kernel():
+    """Deactivates all particles currently stored in fields."""
+    for i in range(max_particles):
+        part_active[i] = 0
 
 # ==========================================
-# MAIN RUNTIME & INTERACTIVITY
+# PYTHON HOST CONTROLLER AND APP INITIALIZER
 # ==========================================
+
+def get_mouse_world_plane(mx, my, cam_pos, cam_fwd, cam_right, cam_up, fov_scale):
+    """Projects cursor coordinate to intersecting position on z = 0 equatorial plane."""
+    rx = (2.0 * mx - 1.0) * aspect / fov_scale
+    ry = (2.0 * my - 1.0) / fov_scale
+    d_ray = cam_fwd + rx * cam_right + ry * cam_up
+    d_ray = d_ray / np.linalg.norm(d_ray)
+    
+    if abs(d_ray[2]) > 1e-4:
+        t = -cam_pos[2] / d_ray[2]
+        if t > 0:
+            return cam_pos + t * d_ray
+    return None
+
+def spawn_planet(spawn_pos):
+    """Spawns a single planet in stable circular Keplerian orbit."""
+    r = np.linalg.norm(spawn_pos)
+    if r < 1.5: return
+    v_mag = math.sqrt(G * M_field[None] / r)
+    v_dir = np.array([-spawn_pos[1], spawn_pos[0], 0.0])
+    v_dir = v_dir / np.linalg.norm(v_dir)
+    spawn_particle_kernel(
+        ti.Vector(spawn_pos),
+        ti.Vector(v_dir * v_mag),
+        0,
+        ti.Vector([0.08, 0.95, 0.65]),
+        10000.0
+    )
+
+def spawn_gas_cloud(spawn_pos):
+    """Spawns a dense cluster of viscous particles to show tidal disruption forces."""
+    r_c = np.linalg.norm(spawn_pos)
+    if r_c < 1.5: return
+    
+    # Spawn 120 micro gas particles in a dense local cloud for fluid visual flow
+    for _ in range(120):
+        angle = np.random.uniform(0, 2 * math.pi)
+        dist = np.random.uniform(0, 0.45)
+        offset = np.array([math.cos(angle)*dist, math.sin(angle)*dist, np.random.uniform(-0.06, 0.06)])
+        p_pos = spawn_pos + offset
+        
+        r = np.linalg.norm(p_pos)
+        v_mag = math.sqrt(G * M_field[None] / r) * np.random.uniform(0.97, 1.03)
+        v_dir = np.array([-p_pos[1], p_pos[0], 0.0])
+        v_dir = v_dir / np.linalg.norm(v_dir)
+        v_dir[2] = np.random.uniform(-0.04, 0.04)
+        v_dir = v_dir / np.linalg.norm(v_dir)
+        
+        col = ti.Vector([1.0, np.random.uniform(0.35, 0.68), 0.08])
+        spawn_particle_kernel(
+            ti.Vector(p_pos),
+            ti.Vector(v_dir * v_mag),
+            1,
+            col,
+            85.0
+        )
+
+def spawn_star(spawn_pos):
+    """Spawns a heavy stellar particle orbiting the black hole."""
+    r = np.linalg.norm(spawn_pos)
+    if r < 1.5: return
+    v_mag = math.sqrt(G * M_field[None] / r)
+    v_dir = np.array([-spawn_pos[1], spawn_pos[0], 0.0])
+    v_dir = v_dir / np.linalg.norm(v_dir)
+    spawn_particle_kernel(
+        ti.Vector(spawn_pos),
+        ti.Vector(v_dir * v_mag),
+        2,
+        ti.Vector([0.35, 0.72, 1.0]),
+        10000.0
+    )
+
+def handle_proper_time_emissions():
+    """Spawns light pulses (type 3) in all directions when orbiting planets tick proper time."""
+    spawn_photons_from_proper_time_kernel()
+
+@ti.kernel
+def spawn_photons_from_proper_time_kernel():
+    """Spawns light pulses (type 3) in all directions when orbiting planets tick proper time."""
+    M = M_field[None]
+    for i in range(max_particles):
+        if part_active[i] == 1 and part_type[i] == 0:  # Planet active
+            pt = part_proper_time[i]
+            last_em = part_last_emit[i]
+            if pt - last_em > 1.8:
+                part_last_emit[i] = pt
+                
+                # Emit 8 photon signal particles in a circle
+                pos = part_pos[i]
+                for j in range(8):
+                    ang = 2.0 * math.pi * j / 8.0
+                    vel_dir = ti.Vector([ti.cos(ang), ti.sin(ang), 0.0])
+                    p_vel = vel_dir.normalized()
+                    spawn_particle_func(pos, p_vel, 3, ti.Vector([0.2, 0.85, 1.0]) * 0.95, 12.0)
+
 def main():
-    # Setup window coordinates
+    # Setup window and canvas
     width, height = 1280, 800
-    aspect = width / height
+    window = ti.ui.Window("Einstein's Horizon - Kerr Black Hole Raytracer", res=(width, height), vsync=True)
+    canvas = window.get_canvas()
+    
+    # Camera settings
+    cam_dist = 22.0
+    cam_elevation = 0.25   # Angle in radians (elevation above equatorial disk)
+    cam_azimuth = 0.0      # Angular coordinate rotation angle
+    fov_scale = 1.6        # Focal scale
+    
+    # Interactive variables
+    paused = False
+    dragging = False
+    last_mx, last_my = 0.0, 0.0
+    
+    # Default Black Hole configuration variables for GUI
+    M_val = 1.0
+    a_val = 0.85
+    disk_brightness_val = 1.5
+    quality_steps = 90
+    sim_speed_val = 1.0
+    overlay_enabled_val = 1
+    disco_val = 0
     
     # Print controls details to console
     print("\n" + "="*50)
-    print("      RELATIVISTIC BLACK HOLE SIMULATION")
+    print("      CINEMATIC KERR BLACK HOLE SIMULATION")
     print("="*50)
-    print("PHYSICS ENGINES:")
-    print(" - Paczynski-Wiita Potential models general relativity orbits.")
-    print(" - Particle temperatures drive color based on T ~ r^-0.75.")
-    print(" - Gravity bends light paths, producing primary & secondary lensed images.")
-    print(" - Real-time Einstein Ring & black hole shadow (R = 2.6 rs) emergent.")
+    print("PHYSICS FEATURES:")
+    print(" - Kerr Metric Raytracer in Kerr-Schild coordinates (horizon-penetrating).")
+    print(" - Relativistic Doppler Beaming shifts disk color temperature and intensity.")
+    print(" - Real-time Einstein Rings & light bending geometry.")
+    print(" - Stable orbits, accretion decay, and tidal disruption.")
+    print(" - Gravitational Time Dilation signal pulses emit at constant proper time.")
     print("-"*50)
     print("CONTROLS:")
-    print("  [SPACE]      : Pause / Resume simulation")
-    print("  [UP ARROW]   : Speed up time (increase dt)")
-    print("  [DOWN ARROW] : Slow down time (decrease dt)")
-    print("  [R]          : Reset all particles")
-    print("  [J]          : Toggle relativistic polar jets")
-    print("  [MOUSE DRAG] : Create a massive perturbation gravity well")
+    print("  [SPACE]        : Pause / Resume simulation")
+    print("  [UP ARROW]     : Increase simulation speed")
+    print("  [DOWN ARROW]   : Decrease simulation speed")
+    print("  [W] / [S]      : Zoom Camera In / Out")
+    print("  [R]            : Reset black hole and particles")
+    print("  [P] + MouseClk : Spawn planet in stable circular orbit")
+    print("  [G] + MouseClk : Spawn gas cloud (Observe TIDAL DISRUPTION)")
+    print("  [S] + MouseClk : Spawn stellar mass star")
+    print("  [C]            : Clear all spawned test particles")
+    print("  [RIGHT-CLICK]  : Drag mouse to orbit camera around black hole")
     print("="*50 + "\n")
     
-    # Initialize Window
-    window = ti.ui.Window("Einstein's Horizon - Black Hole Simulation", res=(width, height), vsync=True)
-    canvas = window.get_canvas()
-    
-    # Initialize fields
-    init_simulation()
-    
-    # Camera settings
-    cam_dist = 18.0
-    cam_elevation = 0.28   # Elevation angle in radians (slight tilt shows halo beautifully)
-    cam_azimuth = 0.0      # Rotating angle around black hole
-    fov_scale = 1.6        # Focal length scale / Zoom factor
-    
-    paused = False
-    
+    # Start loop
     while window.running:
-        # 1. Handle keyboard inputs
+        # Update dynamic constants from local GUI controls
+        M_field[None] = M_val
+        a_field[None] = a_val
+        disk_brightness[None] = disk_brightness_val
+        max_steps_field[None] = quality_steps
+        sim_speed[None] = sim_speed_val
+        overlay_enabled[None] = overlay_enabled_val
+        disco_mode[None] = disco_val
+        
+        # 1. Handle keyboard triggers
         if window.get_event(ti.ui.PRESS):
             ev = window.event
             if ev.key == ti.ui.SPACE:
                 paused = not paused
-                print(f"Simulation {'paused' if paused else 'resumed'}.")
-            elif ev.key == ti.ui.UP:
-                dt[None] = min(0.08, dt[None] + 0.005)
-                print(f"Time-step increased: dt = {dt[None]:.3f}")
-            elif ev.key == ti.ui.DOWN:
-                dt[None] = max(0.002, dt[None] - 0.005)
-                print(f"Time-step decreased: dt = {dt[None]:.3f}")
+                print(f"Simulation {'PAUSED' if paused else 'RESUMED'}.")
             elif ev.key == 'r':
-                init_simulation()
+                clear_particles_kernel()
+                M_val = 1.0
+                a_val = 0.85
+                disk_brightness_val = 1.5
                 print("Simulation reset.")
-            elif ev.key == 'j':
-                jets_enabled[None] = 1 - jets_enabled[None]
-                print(f"Relativistic Jets: {'ENABLED' if jets_enabled[None] == 1 else 'DISABLED'}")
-        
-        # 2. Camera math and world coordinates
-        # Slowly orbit the camera to create a highly cinematic 3D parallax effect
-        if not paused:
-            cam_azimuth += 0.0025
+            elif ev.key == 'c':
+                clear_particles_kernel()
+                print("Particles cleared.")
+            elif ev.key == ti.ui.UP:
+                sim_speed_val = min(3.0, sim_speed_val + 0.25)
+                print(f"Sim speed increased to: {sim_speed_val:.2f}")
+            elif ev.key == ti.ui.DOWN:
+                sim_speed_val = max(0.0, sim_speed_val - 0.25)
+                print(f"Sim speed decreased to: {sim_speed_val:.2f}")
+                
+        # Handle continuous camera zoom keys
+        if window.is_pressed('w'):
+            cam_dist = max(3.5, cam_dist - 0.25)
+        if window.is_pressed('s'):
+            cam_dist = min(38.0, cam_dist + 0.25)
             
+        # 2. Camera coordinate rotation & drag handler
+        if window.is_pressed(ti.ui.RMB):
+            mx, my = window.get_cursor_pos()
+            if not dragging:
+                last_mx, last_my = mx, my
+                dragging = True
+            else:
+                cam_azimuth -= (mx - last_mx) * 4.5
+                cam_elevation += (my - last_my) * 2.8
+                cam_elevation = max(-1.42, min(1.42, cam_elevation))
+                last_mx, last_my = mx, my
+        else:
+            dragging = False
+            
+        # Auto orbit slowly if not paused
+        if not paused and not dragging:
+            cam_azimuth += 0.0016
+            
+        # Compute Camera 3D vectors
         cz = cam_dist * math.sin(cam_elevation)
         c_proj = cam_dist * math.cos(cam_elevation)
         cx = c_proj * math.cos(cam_azimuth)
         cy = c_proj * math.sin(cam_azimuth)
-        
         cam_pos = np.array([cx, cy, cz], dtype=np.float32)
         
-        # Camera local vectors pointing at the black hole (0,0,0)
         cam_fwd = -cam_pos / np.linalg.norm(cam_pos)
         cam_right = np.cross(cam_fwd, np.array([0.0, 0.0, 1.0], dtype=np.float32))
         cam_right = cam_right / np.linalg.norm(cam_right)
         cam_up = np.cross(cam_right, cam_fwd)
         cam_up = cam_up / np.linalg.norm(cam_up)
         
-        # 3. Handle Mouse interaction & Raycast
-        mouse_active = 0
-        mouse_pos_w = np.array([0.0, 0.0, 0.0], dtype=np.float32)
-        
+        # 3. Interactive particle spawning with Mouse Click + key down
         if window.is_pressed(ti.ui.LMB):
-            cursor_pos = window.get_cursor_pos() # mx, my in [0, 1]
-            mx, my = cursor_pos[0], cursor_pos[1]
-            
-            # Screen coordinates normalized to camera aspect and field of view
-            rx = (2.0 * mx - 1.0) * aspect / fov_scale
-            ry = (2.0 * my - 1.0) / fov_scale
-            
-            # Construct ray vector from camera
-            d_ray = cam_fwd + rx * cam_right + ry * cam_up
-            d_ray = d_ray / np.linalg.norm(d_ray)
-            
-            # Intersect ray with z = 0 plane of the accretion disk
-            # cam_pos.z + t * d_ray.z = 0 => t = -cam_pos.z / d_ray.z
-            t = -cam_pos[2] / (d_ray[2] + 1e-5)
-            if t > 0:
-                mouse_pos_w = cam_pos + t * d_ray
-                mouse_active = 1
-                
-        # 4. Physics Updates (skipped if paused)
+            mx, my = window.get_cursor_pos()
+            world_pos = get_mouse_world_plane(mx, my, cam_pos, cam_fwd, cam_right, cam_up, fov_scale)
+            if world_pos is not None:
+                if window.is_pressed('p'):
+                    spawn_planet(world_pos)
+                elif window.is_pressed('g'):
+                    spawn_gas_cloud(world_pos)
+                elif window.is_pressed('s'):
+                    spawn_star(world_pos)
+                    
+        # 4. Step Physics & handle signal emissions
         if not paused:
-            update_physics(mouse_active, ti.Vector(mouse_pos_w))
+            time_field[None] += dt_field[None] * sim_speed_val
+            update_particles_kernel()
+            handle_proper_time_emissions()
             
-        # 5. Project 3D particles to lensed 2D screen positions
-        project_lensing(
+        # 5. Execute 3 Layer Rendering Pipeline on GPU
+        # Layer 1: Raytrace Kerr space accretion disk & starfield
+        raytrace_black_hole(
             ti.Vector(cam_pos),
             ti.Vector(cam_fwd),
             ti.Vector(cam_right),
             ti.Vector(cam_up),
-            aspect,
             fov_scale
         )
         
-        # 6. Render Frame
-        # Clear screen with near-black color
-        canvas.set_background_color((0.005, 0.005, 0.007))
+        # Layer 2: Render interactive lensed particles and trails
+        draw_particles_to_buffer(
+            ti.Vector(cam_pos),
+            ti.Vector(cam_fwd),
+            ti.Vector(cam_right),
+            ti.Vector(cam_up),
+            fov_scale
+        )
         
-        # Render lensed particles
-        canvas.circles(screen_pos, radius=0.0016, per_vertex_color=screen_color)
+        # Layer 3: Render scientific overlays (ISCO, horizon, light sphere)
+        draw_scientific_overlays(
+            ti.Vector(cam_pos),
+            ti.Vector(cam_fwd),
+            ti.Vector(cam_right),
+            ti.Vector(cam_up),
+            fov_scale
+        )
         
-        # Render central event horizon shadow
-        # The shadow has an angular radius of 2.6 * rs / D
-        shadow_radius_ndc = fov_scale * (2.6 * rs) / cam_dist
-        canvas.circles(bh_center, radius=shadow_radius_ndc, per_vertex_color=bh_color)
+        # Final Step: Apply filmic tone mapping & resolve buffer
+        resolve_frame()
+        
+        # Render the image buffer
+        canvas.set_image(pixels)
+        
+        # 6. Render GUI panel with slider adjustments
+        gui = window.get_gui()
+        gui.begin("Einstein's Horizon", 0.02, 0.02, 0.32, 0.45)
+        
+        gui.text("PHYSICAL CONSTANTS:")
+        M_val = gui.slider_float("Mass (M)", M_val, 0.2, 2.5)
+        a_val = gui.slider_float("Spin Parameter (a)", a_val, -0.999, 0.999)
+        disk_brightness_val = gui.slider_float("Disk Glow", disk_brightness_val, 0.1, 4.0)
+        
+        gui.text("CAMERA & SIM SETTINGS:")
+        cam_dist = gui.slider_float("Cam Distance", cam_dist, 4.0, 36.0)
+        fov_scale = gui.slider_float("FOV Zoom", fov_scale, 0.5, 3.5)
+        sim_speed_val = gui.slider_float("Time Flow", sim_speed_val, 0.0, 3.0)
+        quality_steps = gui.slider_int("Lensing Quality", quality_steps, 20, 150)
+        
+        gui.text("VISUAL OVERLAYS:")
+        overlay_enabled_val = gui.checkbox("Show Horizons/ISCO", overlay_enabled_val)
+        disco_val = gui.checkbox("Cinematic Disco Mode", disco_val)
+        
+        # Calculate and display current physics data
+        r_hor = M_val + math.sqrt(max(0.0, M_val**2 - a_val**2))
+        r_isco = 6.0 * M_val
+        if abs(a_val) > 1e-4:
+            sgn = 1.0 if a_val >= 0 else -1.0
+            abs_a = min(abs(a_val), 0.999 * M_val)
+            Z1 = 1.0 + (1.0 - abs_a**2 / M_val**2)**(1.0/3.0) * ((1.0 + abs_a / M_val)**(1.0/3.0) + (1.0 - abs_a / M_val)**(1.0/3.0))
+            Z2 = math.sqrt(3.0 * abs_a**2 / M_val**2 + Z1**2)
+            r_isco = M_val * (3.0 + Z2 - sgn * math.sqrt(max(0.0, (3.0 - Z1) * (3.0 + Z1 + 2.0 * Z2))))
+            
+        gui.text(f"Event Horizon Radius: {r_hor:.3f}")
+        gui.text(f"Photon Sphere Radius: {3.0 * M_val:.3f}")
+        gui.text(f"ISCO Inner Edge: {r_isco:.3f}")
+        
+        gui.end()
         
         window.show()
 
